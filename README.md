@@ -1,6 +1,8 @@
 # Slack MCP Server
 [![Trust Score](https://archestra.ai/mcp-catalog/api/badge/quality/korotovsky/slack-mcp-server)](https://archestra.ai/mcp-catalog/korotovsky__slack-mcp-server)
 
+> **TrueFoundry fork notes:** Based on [korotovsky/slack-mcp-server](https://github.com/korotovsky/slack-mcp-server). Adds **header-based Slack token auth** for AI Gateway (no hardcoded bot/user token required in env). See [docs/04-header-auth-truefoundry.md](docs/04-header-auth-truefoundry.md).
+
 Model Context Protocol (MCP) server for Slack Workspaces. The most powerful MCP Slack server — supports Stdio, SSE and HTTP transports, proxy settings, DMs, Group DMs, Smart History fetch (by date or count), may work via OAuth or in complete stealth mode with no permissions and scopes in Workspace 😏.
 
 > [!IMPORTANT]  

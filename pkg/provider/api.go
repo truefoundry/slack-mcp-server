@@ -17,6 +17,7 @@ import (
 
 	"github.com/korotovsky/slack-mcp-server/pkg/limiter"
 	"github.com/korotovsky/slack-mcp-server/pkg/provider/edge"
+	mcpauth "github.com/korotovsky/slack-mcp-server/pkg/server/auth"
 	"github.com/korotovsky/slack-mcp-server/pkg/transport"
 	"github.com/rusq/slackdump/v3/auth"
 	"github.com/slack-go/slack"
@@ -216,6 +217,8 @@ type SlackAPI interface {
 	GetUsersContext(ctx context.Context, options ...slack.GetUsersOption) ([]slack.User, error)
 	GetUsersInfo(users ...string) (*[]slack.User, error)
 	PostMessageContext(ctx context.Context, channel string, options ...slack.MsgOption) (string, string, error)
+	UpdateMessageContext(ctx context.Context, channelID, timestamp string, options ...slack.MsgOption) (string, string, string, error)
+	DeleteMessageContext(ctx context.Context, channelID, messageTimestamp string) (string, string, error)
 	MarkConversationContext(ctx context.Context, channel, ts string) error
 	AddReactionContext(ctx context.Context, name string, item slack.ItemRef) error
 	RemoveReactionContext(ctx context.Context, name string, item slack.ItemRef) error
@@ -274,9 +277,14 @@ type MCPSlackClient struct {
 }
 
 type ApiProvider struct {
-	transport string
-	client    SlackAPI
-	logger    *zap.Logger
+	transport  string
+	client     SlackAPI
+	logger     *zap.Logger
+	headerAuth bool
+
+	// Per-token Slack clients for header-based auth (TrueFoundry / multi-tenant).
+	clientsMu      sync.RWMutex
+	clientsByToken map[string]*clientCacheEntry
 
 	rateLimiter        *rate.Limiter
 	cacheTTL           time.Duration
@@ -533,6 +541,14 @@ func (c *MCPSlackClient) PostMessageContext(ctx context.Context, channelID strin
 	return c.slackClient.PostMessageContext(ctx, channelID, options...)
 }
 
+func (c *MCPSlackClient) UpdateMessageContext(ctx context.Context, channelID, timestamp string, options ...slack.MsgOption) (string, string, string, error) {
+	return c.slackClient.UpdateMessageContext(ctx, channelID, timestamp, options...)
+}
+
+func (c *MCPSlackClient) DeleteMessageContext(ctx context.Context, channelID, messageTimestamp string) (string, string, error) {
+	return c.slackClient.DeleteMessageContext(ctx, channelID, messageTimestamp)
+}
+
 func (c *MCPSlackClient) AddReactionContext(ctx context.Context, name string, item slack.ItemRef) error {
 	return c.slackClient.AddReactionContext(ctx, name, item)
 }
@@ -652,6 +668,9 @@ func New(transport string, logger *zap.Logger) *ApiProvider {
 		)
 	}
 
+	headerAuth := mcpauth.HeaderAuthEnabled() ||
+		((transport == "sse" || transport == "http") && !mcpauth.EnvSlackTokensConfigured())
+
 	// Priority 1: XOXP token (User OAuth)
 	if xoxpToken != "" {
 		authProvider, err = auth.NewValueAuth(xoxpToken, "")
@@ -678,16 +697,54 @@ func New(transport string, logger *zap.Logger) *ApiProvider {
 	}
 
 	// Priority 3: XOXC/XOXD tokens (session-based)
-	if xoxcToken == "" || xoxdToken == "" {
-		logger.Fatal("Authentication required: Either SLACK_MCP_XOXP_TOKEN, SLACK_MCP_XOXB_TOKEN, or both SLACK_MCP_XOXC_TOKEN and SLACK_MCP_XOXD_TOKEN must be provided")
+	if xoxcToken != "" && xoxdToken != "" {
+		authProvider, err = auth.NewValueAuth(xoxcToken, xoxdToken)
+		if err != nil {
+			logger.Fatal("Failed to create auth provider with XOXC/XOXD tokens", zap.Error(err))
+		}
+
+		return newWithXOXC(transport, authProvider, logger)
 	}
 
-	authProvider, err = auth.NewValueAuth(xoxcToken, xoxdToken)
-	if err != nil {
-		logger.Fatal("Failed to create auth provider with XOXC/XOXD tokens", zap.Error(err))
+	// Priority 4: header-based Slack tokens (TrueFoundry Gateway / multi-tenant)
+	if headerAuth {
+		logger.Info("Starting in header-auth mode: Slack tokens will be read from request headers",
+			zap.String("context", "console"),
+			zap.String("headers", "X-Slack-User-Token | X-Slack-Bot-Token | X-Slack-Token | Authorization: Bearer xox..."),
+		)
+		return newWithHeaderAuth(transport, logger)
 	}
 
-	return newWithXOXC(transport, authProvider, logger)
+	logger.Fatal("Authentication required: Either SLACK_MCP_XOXP_TOKEN, SLACK_MCP_XOXB_TOKEN, both SLACK_MCP_XOXC_TOKEN and SLACK_MCP_XOXD_TOKEN, or SLACK_MCP_HEADER_AUTH=true with per-request Slack token headers")
+	return nil
+}
+
+func newWithHeaderAuth(transport string, logger *zap.Logger) *ApiProvider {
+	ap := &ApiProvider{
+		transport:      transport,
+		client:         nil,
+		logger:         logger,
+		headerAuth:     true,
+		clientsByToken: make(map[string]*clientCacheEntry),
+
+		rateLimiter:        limiter.Tier2.Limiter(),
+		cacheTTL:           getCacheTTL(),
+		minRefreshInterval: getMinRefreshInterval(),
+
+		usersCachePath:    getCachePathWithTeamID("header", "users_cache.json"),
+		channelsCachePath: getCachePathWithTeamID("header", "channels_cache_v2.json"),
+	}
+	ap.usersSnapshot.Store(&UsersCache{
+		Users:    make(map[string]slack.User),
+		UsersInv: make(map[string]string),
+	})
+	ap.channelsSnapshot.Store(&ChannelsCache{
+		Channels:    make(map[string]Channel),
+		ChannelsInv: make(map[string]string),
+	})
+	// Mark ready so tool calls are not blocked waiting for env-token cache warmup.
+	ap.SkipCache()
+	return ap
 }
 
 func newWithXOXP(transport string, authProvider auth.ValueAuth, logger *zap.Logger) *ApiProvider {
@@ -1369,16 +1426,19 @@ func (ap *ApiProvider) ServerTransport() string {
 	return ap.transport
 }
 
-func (ap *ApiProvider) Slack() SlackAPI {
-	return ap.client
-}
-
 func (ap *ApiProvider) IsBotToken() bool {
+	// Header-auth mode: register all tools at startup; runtime token type varies per request.
+	if ap.headerAuth {
+		return false
+	}
 	client, ok := ap.client.(*MCPSlackClient)
 	return ok && client != nil && client.IsBotToken()
 }
 
 func (ap *ApiProvider) IsOAuth() bool {
+	if ap.headerAuth {
+		return true
+	}
 	client, ok := ap.client.(*MCPSlackClient)
 	return ok && client != nil && client.IsOAuth()
 }
@@ -1393,7 +1453,11 @@ var slackUserIDPattern = regexp.MustCompile(`^[UW][A-Z0-9]{2,}$`)
 // For browser tokens (xoxc/xoxd), it uses the edge API's UsersSearch method.
 func (ap *ApiProvider) SearchUsers(ctx context.Context, query string, limit int) ([]slack.User, error) {
 	if slackUserIDPattern.MatchString(query) {
-		users, err := ap.client.GetUsersInfo(query)
+		client, err := ap.resolveSlack(ctx)
+		if err != nil {
+			return nil, err
+		}
+		users, err := client.GetUsersInfo(query)
 		if err != nil {
 			return nil, err
 		}
@@ -1403,11 +1467,16 @@ func (ap *ApiProvider) SearchUsers(ctx context.Context, query string, limit int)
 		return nil, nil
 	}
 
+	client, err := ap.resolveSlack(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	if ap.IsOAuth() {
 		return ap.searchUsersInCache(query, limit)
 	}
 
-	return ap.client.UsersSearch(ctx, query, limit)
+	return client.UsersSearch(ctx, query, limit)
 }
 
 // searchUsersInCache performs a case-insensitive regex search on cached users.
