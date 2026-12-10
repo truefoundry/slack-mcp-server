@@ -71,11 +71,17 @@ func main() {
 	p := provider.New(transport, logger)
 	s := server.NewMCPServer(p, logger, enabledTools)
 
-	if noCache {
+	if noCache || p.HeaderAuthMode() {
 		p.SkipCache()
-		logger.Info("Cache loading disabled via --no-cache flag",
-			zap.String("context", "console"),
-		)
+		if p.HeaderAuthMode() {
+			logger.Info("Header-auth mode: skipping startup user/channel cache (Slack token arrives per request)",
+				zap.String("context", "console"),
+			)
+		} else {
+			logger.Info("Cache loading disabled via --no-cache flag",
+				zap.String("context", "console"),
+			)
+		}
 	} else {
 		go func() {
 			var once sync.Once

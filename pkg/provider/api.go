@@ -894,6 +894,9 @@ func (ap *ApiProvider) ForceRefreshUsers(ctx context.Context) error {
 // for a single cache miss (O(1) API call vs O(all users)).
 // Disk persistence is skipped — the next full refresh will persist the entry.
 func (ap *ApiProvider) PatchUser(ctx context.Context, userID string) (*slack.User, error) {
+	if ap.client == nil {
+		return nil, errors.New("user cache is unavailable without a process-level Slack client; use a user ID")
+	}
 	usersInfo, err := ap.client.GetUsersInfo(userID)
 	if err != nil {
 		ap.logger.Warn("Failed to fetch user for cache patch", zap.String("user_id", userID), zap.Error(err))
@@ -1018,6 +1021,12 @@ func (ap *ApiProvider) fetchAndStoreUsers(ctx context.Context) error {
 		list        []slack.User
 		optionLimit = slack.GetUsersOptionLimit(1000)
 	)
+
+	if ap.client == nil {
+		ap.logger.Debug("Skipping users cache fetch: no process-level Slack client")
+		ap.usersReady.Store(true)
+		return nil
+	}
 
 	users, err := ap.client.GetUsersContext(ctx,
 		optionLimit,
@@ -1252,6 +1261,9 @@ func (ap *ApiProvider) fetchAndStoreChannels(ctx context.Context) error {
 }
 
 func (ap *ApiProvider) GetSlackConnect(ctx context.Context) ([]slack.User, error) {
+	if ap.client == nil {
+		return nil, nil
+	}
 	boot, err := ap.client.ClientUserBoot(ctx)
 	if err != nil {
 		ap.logger.Error("Failed to fetch client user boot", zap.Error(err))
@@ -1309,6 +1321,11 @@ func (ap *ApiProvider) getChannelsMultiType(ctx context.Context, channelTypes []
 	for {
 		if err := ap.rateLimiter.Wait(ctx); err != nil {
 			ap.logger.Error("Rate limiter wait failed", zap.Error(err))
+			return nil
+		}
+
+		if ap.client == nil {
+			ap.logger.Debug("Skipping channels cache fetch: no process-level Slack client")
 			return nil
 		}
 

@@ -72,4 +72,4 @@ auth_data:
 - Write tools still need the usual enable flags (`SLACK_MCP_ADD_MESSAGE_TOOL=true`, etc.).
 - With message posting enabled, `conversations_update_message` and `conversations_delete_message` are also registered. Set `reply_broadcast: true` with `thread_ts` to also send a thread reply to the channel.
 - Search still requires a **user** token (`xoxp`); bot tokens cannot use `search.messages`.
-- Channel/user name caches are skipped in header-only mode until a client is created; prefer channel/user IDs or warm with an env token if you need name lookups.
+- Channel/user name caches are skipped in header-only mode because the Slack token is not known at startup. Use channel IDs and user IDs (`C...`, `U...`) instead of `#name` / `@name`.
