@@ -216,6 +216,7 @@ type SlackAPI interface {
 	AuthTestContext(ctx context.Context) (*slack.AuthTestResponse, error)
 	GetUsersContext(ctx context.Context, options ...slack.GetUsersOption) ([]slack.User, error)
 	GetUsersInfo(users ...string) (*[]slack.User, error)
+	GetUserByEmailContext(ctx context.Context, email string) (*slack.User, error)
 	PostMessageContext(ctx context.Context, channel string, options ...slack.MsgOption) (string, string, error)
 	UpdateMessageContext(ctx context.Context, channelID, timestamp string, options ...slack.MsgOption) (string, string, string, error)
 	DeleteMessageContext(ctx context.Context, channelID, messageTimestamp string) (string, string, error)
@@ -397,6 +398,10 @@ func (c *MCPSlackClient) GetUsersContext(ctx context.Context, options ...slack.G
 
 func (c *MCPSlackClient) GetUsersInfo(users ...string) (*[]slack.User, error) {
 	return c.slackClient.GetUsersInfo(users...)
+}
+
+func (c *MCPSlackClient) GetUserByEmailContext(ctx context.Context, email string) (*slack.User, error) {
+	return c.slackClient.GetUserByEmailContext(ctx, email)
 }
 
 func (c *MCPSlackClient) MarkConversationContext(ctx context.Context, channel, ts string) error {
@@ -1490,10 +1495,63 @@ func (ap *ApiProvider) SearchUsers(ctx context.Context, query string, limit int)
 	}
 
 	if ap.IsOAuth() {
-		return ap.searchUsersInCache(query, limit)
+		cached, err := ap.searchUsersInCache(query, limit)
+		if err != nil {
+			return nil, err
+		}
+		if len(cached) > 0 || len(ap.usersSnapshot.Load().Users) > 0 {
+			return cached, nil
+		}
+		return ap.searchUsersLive(ctx, client, query, limit)
 	}
 
 	return client.UsersSearch(ctx, query, limit)
+}
+
+func looksLikeEmail(query string) bool {
+	return strings.Contains(query, "@") && strings.Contains(query, ".")
+}
+
+// searchUsersLive lists workspace users with the request token and matches
+// name or email. Used when the startup cache is empty (header auth / --no-cache).
+func (ap *ApiProvider) searchUsersLive(ctx context.Context, client SlackAPI, query string, limit int) ([]slack.User, error) {
+	if looksLikeEmail(query) {
+		user, err := client.GetUserByEmailContext(ctx, query)
+		if err == nil && user != nil {
+			return []slack.User{*user}, nil
+		}
+		if err != nil {
+			ap.logger.Debug("users.lookupByEmail failed, falling back to users.list", zap.Error(err))
+		}
+	}
+
+	users, err := client.GetUsersContext(ctx, slack.GetUsersOptionLimit(200))
+	if err != nil {
+		return nil, err
+	}
+
+	pattern, err := regexp.Compile("(?i)" + regexp.QuoteMeta(query))
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]slack.User, 0, limit)
+	for _, user := range users {
+		if user.Deleted {
+			continue
+		}
+		if pattern.MatchString(user.Name) ||
+			pattern.MatchString(user.RealName) ||
+			pattern.MatchString(user.Profile.DisplayName) ||
+			pattern.MatchString(user.Profile.Email) ||
+			strings.EqualFold(user.Profile.Email, query) {
+			results = append(results, user)
+			if limit > 0 && len(results) >= limit {
+				break
+			}
+		}
+	}
+	return results, nil
 }
 
 // searchUsersInCache performs a case-insensitive regex search on cached users.

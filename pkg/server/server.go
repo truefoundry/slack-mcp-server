@@ -699,6 +699,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 	}
 }
 
+// StartWithOAuth serves the MCP handler plus Slack OAuth discovery endpoints.
+func StartWithOAuth(addr string, handler http.Handler) error {
+	return http.ListenAndServe(addr, WithOAuth(handler))
+}
+
 func (s *MCPServer) ServeSSE(addr string) *server.SSEServer {
 	s.logger.Info("Creating SSE server",
 		zap.String("context", "console"),
