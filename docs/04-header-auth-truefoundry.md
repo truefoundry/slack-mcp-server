@@ -58,7 +58,9 @@ The server publishes Slack OAuth metadata for TrueFoundry Gateway discovery:
 
 1. In the Slack app, add the Gateway OAuth callback URL under **Redirect URLs**.
 2. Register the MCP URL and choose **OAuth2** / authorization code. Discovery fills `authorization_url` and `token_url`.
-3. Enter the Slack app **Client ID** and **Client Secret**.
+3. Enter the Slack app **Client ID** and **Client Secret**. Turn off PKCE if the form enables it; Slack app install uses the client secret.
+4. Add every requested bot and user scope on the Slack app before connecting. A scope that is missing from the app, or a user-only scope sent as a bot scope, makes Slack show **Invalid permissions requested**.
+5. Set `SLACK_MCP_OAUTH_USER_SCOPES=none` to request only bot scopes.
 4. Each user connects Slack. Gateway stores that user's token and sends `Authorization: Bearer <token>` on tool calls.
 
 Optional env overrides: `SLACK_MCP_OAUTH_BOT_SCOPES` and `SLACK_MCP_OAUTH_USER_SCOPES` (comma-separated).

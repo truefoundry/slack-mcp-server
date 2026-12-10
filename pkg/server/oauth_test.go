@@ -44,6 +44,24 @@ func TestOAuthAuthorizeRedirect(t *testing.T) {
 	if loc == "" || !containsAll(loc, "https://slack.com/oauth/v2/authorize", "client_id=abc", "state=xyz", "user_scope=") {
 		t.Fatalf("unexpected redirect: %s", loc)
 	}
+	if contains(loc, "scope=search") || contains(loc, "search%3Aread") && !contains(loc, "user_scope=") {
+		t.Fatalf("bot scope leaked user-only permission: %s", loc)
+	}
+}
+
+func TestOAuthAuthorizeIgnoresGatewayUserScopesAsBotScopes(t *testing.T) {
+	mux := http.NewServeMux()
+	RegisterOAuthRoutes(mux)
+	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?client_id=abc&scope=search%3Aread+channels%3Awrite", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	loc := rec.Header().Get("Location")
+	if contains(loc, "scope=search") {
+		t.Fatalf("gateway user scopes were copied into Slack bot scope: %s", loc)
+	}
+	if !contains(loc, "channels%3Ahistory") {
+		t.Fatalf("expected default bot scopes, got %s", loc)
+	}
 }
 
 func containsAll(s string, parts ...string) bool {

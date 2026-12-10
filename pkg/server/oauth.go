@@ -60,7 +60,7 @@ func RegisterOAuthRoutes(mux *http.ServeMux) {
 func publicBase(r *http.Request) string {
 	scheme := "https"
 	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
-		scheme = strings.Split(proto, ",")[0]
+		scheme = strings.TrimSpace(strings.Split(proto, ",")[0])
 	} else if r.TLS == nil && (strings.HasPrefix(r.Host, "localhost") || strings.HasPrefix(r.Host, "127.0.0.1")) {
 		scheme = "http"
 	}
@@ -75,9 +75,8 @@ func handleAuthServerMetadata(w http.ResponseWriter, r *http.Request) {
 		"token_endpoint":                        base + "/oauth/token",
 		"response_types_supported":              []string{"code"},
 		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
-		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"client_secret_post", "client_secret_basic"},
-		"scopes_supported":                      defaultUserScopes,
+		"scopes_supported":                      defaultBotScopes,
 	})
 }
 
@@ -94,7 +93,7 @@ func handleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
 func handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	out := url.Values{}
-	for _, key := range []string{"client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method"} {
+	for _, key := range []string{"client_id", "redirect_uri", "state"} {
 		if v := q.Get(key); v != "" {
 			out.Set(key, v)
 		}
@@ -108,11 +107,12 @@ func handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	if v := strings.TrimSpace(os.Getenv("SLACK_MCP_OAUTH_USER_SCOPES")); v != "" {
 		userScopes = v
 	}
-	if scope := q.Get("scope"); scope != "" {
-		botScopes = strings.ReplaceAll(scope, " ", ",")
-	}
+	// Gateway may send user scopes in `scope`. Slack rejects those as bot scopes
+	// with "Invalid permissions requested", so keep bot and user scopes separate.
 	out.Set("scope", botScopes)
-	out.Set("user_scope", userScopes)
+	if userScopes != "" && userScopes != "none" {
+		out.Set("user_scope", userScopes)
+	}
 
 	http.Redirect(w, r, slackAuthorizeURL+"?"+out.Encode(), http.StatusFound)
 }
