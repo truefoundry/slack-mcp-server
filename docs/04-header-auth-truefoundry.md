@@ -49,9 +49,19 @@ Or:
 
 ### Per-user / OAuth access token
 
-1. Configure Gateway **OAuth2** against Slack (or Individual Credentials).
-2. Gateway forwards the access token as `Authorization: Bearer xoxp-...`.
-3. This server detects Slack-shaped bearer tokens and uses them as the Slack API credential.
+The server publishes Slack OAuth metadata for TrueFoundry Gateway discovery:
+
+- `GET /.well-known/oauth-authorization-server`
+- `GET /.well-known/oauth-protected-resource`
+- `GET /oauth/authorize` redirects to Slack
+- `POST /oauth/token` exchanges the code and returns the user token (`xoxp`) when Slack provides one, otherwise the bot token (`xoxb`)
+
+1. In the Slack app, add the Gateway OAuth callback URL under **Redirect URLs**.
+2. Register the MCP URL and choose **OAuth2** / authorization code. Discovery fills `authorization_url` and `token_url`.
+3. Enter the Slack app **Client ID** and **Client Secret**.
+4. Each user connects Slack. Gateway stores that user's token and sends `Authorization: Bearer <token>` on tool calls.
+
+Optional env overrides: `SLACK_MCP_OAUTH_BOT_SCOPES` and `SLACK_MCP_OAUTH_USER_SCOPES` (comma-separated).
 
 Optional: set `SLACK_MCP_API_KEY` and send it as `X-MCP-API-Key` when `Authorization` already carries the Slack token.
 
@@ -73,3 +83,4 @@ auth_data:
 - With message posting enabled, `conversations_update_message` and `conversations_delete_message` are also registered. Set `reply_broadcast: true` with `thread_ts` to also send a thread reply to the channel.
 - Search still requires a **user** token (`xoxp`); bot tokens cannot use `search.messages`.
 - Channel/user name caches are skipped in header-only mode because the Slack token is not known at startup. Use channel IDs and user IDs (`C...`, `U...`) instead of `#name` / `@name`.
+- `users_search` by name or email lists workspace users with the request token when that cache is empty. Email lookup needs `users:read.email`.
