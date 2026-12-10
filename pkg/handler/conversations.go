@@ -94,11 +94,12 @@ type searchParams struct {
 }
 
 type addMessageParams struct {
-	channel     string
-	threadTs    string
-	text        string
-	contentType string
-	blocks      []slack.Block
+	channel         string
+	threadTs        string
+	text            string
+	contentType     string
+	blocks          []slack.Block
+	replyBroadcast  bool
 }
 
 type addReactionParams struct {
@@ -160,7 +161,7 @@ func (ch *ConversationsHandler) UsersResource(ctx context.Context, request mcp.R
 	}
 
 	// Slack auth test
-	ar, err := ch.apiProvider.Slack().AuthTest()
+	ar, err := ch.apiProvider.Slack(ctx).AuthTest()
 	if err != nil {
 		ch.logger.Error("Slack AuthTest failed", zap.Error(err))
 		return nil, err
@@ -222,6 +223,11 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 	var options []slack.MsgOption
 	if params.threadTs != "" {
 		options = append(options, slack.MsgOptionTS(params.threadTs))
+		if params.replyBroadcast {
+			options = append(options, slack.MsgOptionBroadcast())
+		}
+	} else if params.replyBroadcast {
+		return nil, errors.New("reply_broadcast only applies to thread replies: set thread_ts to the parent message timestamp")
 	}
 
 	if params.blocks != nil {
@@ -263,7 +269,7 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 		zap.String("thread_ts", params.threadTs),
 		zap.String("content_type", params.contentType),
 	)
-	respChannel, respTimestamp, err := ch.apiProvider.Slack().PostMessageContext(ctx, params.channel, options...)
+	respChannel, respTimestamp, err := ch.apiProvider.Slack(ctx).PostMessageContext(ctx, params.channel, options...)
 	if err != nil {
 		ch.logger.Error("Slack PostMessageContext failed", zap.Error(err))
 		return nil, err
@@ -271,7 +277,7 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 
 	toolConfig := os.Getenv("SLACK_MCP_ADD_MESSAGE_MARK")
 	if toolConfig == "1" || toolConfig == "true" || toolConfig == "yes" {
-		err := ch.apiProvider.Slack().MarkConversationContext(ctx, params.channel, respTimestamp)
+		err := ch.apiProvider.Slack(ctx).MarkConversationContext(ctx, params.channel, respTimestamp)
 		if err != nil {
 			ch.logger.Error("Slack MarkConversationContext failed", zap.Error(err))
 			return nil, err
@@ -279,9 +285,194 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 	}
 
 	if params.threadTs != "" {
+		if params.replyBroadcast {
+			return mcp.NewToolResultText(fmt.Sprintf("Successfully posted message to channel %s in thread %s and also sent it to the channel (ts=%s)", respChannel, params.threadTs, respTimestamp)), nil
+		}
 		return mcp.NewToolResultText(fmt.Sprintf("Successfully posted message to channel %s in thread %s (ts=%s)", respChannel, params.threadTs, respTimestamp)), nil
 	}
 	return mcp.NewToolResultText(fmt.Sprintf("Successfully posted message to channel %s (ts=%s)", respChannel, respTimestamp)), nil
+}
+
+func parseReplyBroadcastArg(request mcp.CallToolRequest) (bool, error) {
+	raw, ok := request.GetArguments()["reply_broadcast"]
+	if !ok || raw == nil {
+		return false, nil
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v, nil
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true":
+			return true, nil
+		case "false", "":
+			return false, nil
+		default:
+			return false, fmt.Errorf("reply_broadcast must be a boolean (true or false), got the string %q", v)
+		}
+	default:
+		return false, fmt.Errorf("reply_broadcast must be a boolean (true or false)")
+	}
+}
+
+func parseMessageBlocks(request mcp.CallToolRequest) ([]slack.Block, error) {
+	args := request.GetArguments()
+	rawBlocks, ok := args["blocks"]
+	if !ok || rawBlocks == nil {
+		return nil, nil
+	}
+	var blocksJSON []byte
+	switch v := rawBlocks.(type) {
+	case string:
+		if v != "" {
+			blocksJSON = []byte(v)
+		}
+	default:
+		var err error
+		blocksJSON, err = json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("blocks must be valid Slack Block Kit JSON: %w", err)
+		}
+	}
+	if blocksJSON == nil {
+		return nil, nil
+	}
+	var slackBlocks slack.Blocks
+	if err := json.Unmarshal(blocksJSON, &slackBlocks); err != nil {
+		return nil, fmt.Errorf("blocks must be valid Slack Block Kit JSON: %w", err)
+	}
+	return slackBlocks.BlockSet, nil
+}
+
+func messageContentOptions(textValue, contentType string, blocks []slack.Block) ([]slack.MsgOption, error) {
+	var options []slack.MsgOption
+	if blocks != nil {
+		options = append(options, slack.MsgOptionBlocks(blocks...))
+		if textValue != "" {
+			options = append(options, slack.MsgOptionText(textValue, false))
+		}
+		return options, nil
+	}
+	switch contentType {
+	case "text/plain":
+		options = append(options, slack.MsgOptionDisableMarkdown())
+		options = append(options, slack.MsgOptionText(textValue, false))
+	case "text/markdown":
+		converted, err := slackGoUtil.ConvertMarkdownTextToBlocks(textValue)
+		if err != nil {
+			options = append(options, slack.MsgOptionDisableMarkdown())
+			options = append(options, slack.MsgOptionText(textValue, false))
+		} else {
+			options = append(options, slack.MsgOptionBlocks(converted...))
+			options = append(options, slack.MsgOptionText(textValue, false))
+		}
+	default:
+		return nil, errors.New("content_type must be either 'text/plain' or 'text/markdown'")
+	}
+	return options, nil
+}
+
+func (ch *ConversationsHandler) ensureMessageWriteAllowed(channel, toolName string) error {
+	toolConfig := os.Getenv("SLACK_MCP_ADD_MESSAGE_TOOL")
+	enabledTools := os.Getenv("SLACK_MCP_ENABLED_TOOLS")
+	if toolConfig == "" {
+		if !strings.Contains(enabledTools, "conversations_add_message") && !strings.Contains(enabledTools, toolName) {
+			return errors.New(
+				"message write tools are disabled by default. Set SLACK_MCP_ADD_MESSAGE_TOOL=true (or a channel list), or include the tool in SLACK_MCP_ENABLED_TOOLS",
+			)
+		}
+		toolConfig = "true"
+	}
+	if !isChannelAllowedForConfig(channel, toolConfig) {
+		return fmt.Errorf("%s is not allowed for channel %q, applied policy: %s", toolName, channel, toolConfig)
+	}
+	return nil
+}
+
+// ConversationsUpdateMessageHandler edits an existing message.
+func (ch *ConversationsHandler) ConversationsUpdateMessageHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	ch.logger.Debug("ConversationsUpdateMessageHandler called", zap.Any("params", request.Params))
+
+	if ready, err := ch.apiProvider.IsReady(); !ready {
+		ch.logger.Error("API provider not ready", zap.Error(err))
+		return nil, err
+	}
+
+	channel := request.GetString("channel_id", "")
+	if channel == "" {
+		return nil, errors.New("channel_id must be a string")
+	}
+	channel, err := ch.resolveChannelID(ctx, channel)
+	if err != nil {
+		return nil, err
+	}
+	if err := ch.ensureMessageWriteAllowed(channel, "conversations_update_message"); err != nil {
+		return nil, err
+	}
+
+	ts := request.GetString("timestamp", "")
+	if ts == "" || !strings.Contains(ts, ".") {
+		return nil, errors.New("timestamp must be a valid message timestamp in format 1234567890.123456")
+	}
+
+	msgText := request.GetString("text", "")
+	if msgText == "" {
+		msgText = request.GetString("payload", "")
+	}
+	contentType := request.GetString("content_type", "text/markdown")
+	blocks, err := parseMessageBlocks(request)
+	if err != nil {
+		return nil, err
+	}
+	if msgText == "" && blocks == nil {
+		return nil, errors.New("either text or blocks must be provided")
+	}
+
+	options, err := messageContentOptions(msgText, contentType, blocks)
+	if err != nil {
+		return nil, err
+	}
+
+	respChannel, respTimestamp, _, err := ch.apiProvider.Slack(ctx).UpdateMessageContext(ctx, channel, ts, options...)
+	if err != nil {
+		ch.logger.Error("Slack UpdateMessageContext failed", zap.Error(err))
+		return nil, err
+	}
+	return mcp.NewToolResultText(fmt.Sprintf("Successfully updated message in channel %s (ts=%s)", respChannel, respTimestamp)), nil
+}
+
+// ConversationsDeleteMessageHandler deletes an existing message.
+func (ch *ConversationsHandler) ConversationsDeleteMessageHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	ch.logger.Debug("ConversationsDeleteMessageHandler called", zap.Any("params", request.Params))
+
+	if ready, err := ch.apiProvider.IsReady(); !ready {
+		ch.logger.Error("API provider not ready", zap.Error(err))
+		return nil, err
+	}
+
+	channel := request.GetString("channel_id", "")
+	if channel == "" {
+		return nil, errors.New("channel_id must be a string")
+	}
+	channel, err := ch.resolveChannelID(ctx, channel)
+	if err != nil {
+		return nil, err
+	}
+	if err := ch.ensureMessageWriteAllowed(channel, "conversations_delete_message"); err != nil {
+		return nil, err
+	}
+
+	ts := request.GetString("timestamp", "")
+	if ts == "" || !strings.Contains(ts, ".") {
+		return nil, errors.New("timestamp must be a valid message timestamp in format 1234567890.123456")
+	}
+
+	respChannel, respTimestamp, err := ch.apiProvider.Slack(ctx).DeleteMessageContext(ctx, channel, ts)
+	if err != nil {
+		ch.logger.Error("Slack DeleteMessageContext failed", zap.Error(err))
+		return nil, err
+	}
+	return mcp.NewToolResultText(fmt.Sprintf("Successfully deleted message in channel %s (ts=%s)", respChannel, respTimestamp)), nil
 }
 
 // ReactionsAddHandler adds an emoji reaction to a message
@@ -311,7 +502,7 @@ func (ch *ConversationsHandler) ReactionsAddHandler(ctx context.Context, request
 		zap.String("emoji", params.emoji),
 	)
 
-	err = ch.apiProvider.Slack().AddReactionContext(ctx, params.emoji, itemRef)
+	err = ch.apiProvider.Slack(ctx).AddReactionContext(ctx, params.emoji, itemRef)
 	if err != nil {
 		ch.logger.Error("Slack AddReactionContext failed", zap.Error(err))
 		return nil, err
@@ -347,7 +538,7 @@ func (ch *ConversationsHandler) ReactionsRemoveHandler(ctx context.Context, requ
 		zap.String("emoji", params.emoji),
 	)
 
-	err = ch.apiProvider.Slack().RemoveReactionContext(ctx, params.emoji, itemRef)
+	err = ch.apiProvider.Slack(ctx).RemoveReactionContext(ctx, params.emoji, itemRef)
 	if err != nil {
 		ch.logger.Error("Slack RemoveReactionContext failed", zap.Error(err))
 		return nil, err
@@ -435,7 +626,7 @@ func (ch *ConversationsHandler) FilesGetHandler(ctx context.Context, request mcp
 		return nil, err
 	}
 
-	fileInfo, _, _, err := ch.apiProvider.Slack().GetFileInfoContext(ctx, params.fileID, 0, 0)
+	fileInfo, _, _, err := ch.apiProvider.Slack(ctx).GetFileInfoContext(ctx, params.fileID, 0, 0)
 	if err != nil {
 		ch.logger.Error("Slack GetFileInfoContext failed", zap.Error(err))
 		return nil, err
@@ -454,7 +645,7 @@ func (ch *ConversationsHandler) FilesGetHandler(ctx context.Context, request mcp
 		return nil, errors.New("file has no downloadable URL")
 	}
 
-	err = ch.apiProvider.Slack().GetFileContext(ctx, downloadURL, &buf)
+	err = ch.apiProvider.Slack(ctx).GetFileContext(ctx, downloadURL, &buf)
 	if err != nil {
 		ch.logger.Error("Slack GetFileContext failed", zap.Error(err))
 		return nil, err
@@ -547,7 +738,7 @@ func (ch *ConversationsHandler) ConversationsHistoryHandler(ctx context.Context,
 		Cursor:    params.cursor,
 		Inclusive: false,
 	}
-	history, err := ch.apiProvider.Slack().GetConversationHistoryContext(ctx, &historyParams)
+	history, err := ch.apiProvider.Slack(ctx).GetConversationHistoryContext(ctx, &historyParams)
 	if err != nil {
 		ch.logger.Error("GetConversationHistoryContext failed", zap.Error(err))
 		return nil, err
@@ -587,7 +778,7 @@ func (ch *ConversationsHandler) ConversationsRepliesHandler(ctx context.Context,
 		Cursor:    params.cursor,
 		Inclusive: false,
 	}
-	replies, hasMore, nextCursor, err := ch.apiProvider.Slack().GetConversationRepliesContext(ctx, &repliesParams)
+	replies, hasMore, nextCursor, err := ch.apiProvider.Slack(ctx).GetConversationRepliesContext(ctx, &repliesParams)
 	if err != nil {
 		ch.logger.Error("GetConversationRepliesContext failed", zap.Error(err))
 		return nil, err
@@ -621,7 +812,7 @@ func (ch *ConversationsHandler) ConversationsSearchHandler(ctx context.Context, 
 
 	rl := limiter.Tier2.Limiter()
 	messagesRes, err := limiter.CallWithRetry(ctx, rl, 2, slackRetryAfter, func() (*slack.SearchMessages, error) {
-		msgs, _, err := ch.apiProvider.Slack().SearchContext(ctx, params.query, searchParams)
+		msgs, _, err := ch.apiProvider.Slack(ctx).SearchContext(ctx, params.query, searchParams)
 		return msgs, err
 	})
 	if err != nil {
@@ -662,7 +853,7 @@ func (ch *ConversationsHandler) ConversationsUnreadsHandler(ctx context.Context,
 
 	// Fetch muted channels unless the caller wants them included
 	if !params.includeMuted {
-		mutedChannels, err := ch.apiProvider.Slack().GetMutedChannels(ctx)
+		mutedChannels, err := ch.apiProvider.Slack(ctx).GetMutedChannels(ctx)
 		if err != nil {
 			ch.logger.Warn("Failed to fetch muted channels, proceeding without mute filter", zap.Error(err))
 			params.mutedUnavailable = true
@@ -687,7 +878,7 @@ func (ch *ConversationsHandler) ConversationsUnreadsHandler(ctx context.Context,
 		return ch.getUnreadsViaConversationsInfo(ctx, params)
 	}
 
-	counts, err := ch.apiProvider.Slack().ClientCounts(ctx)
+	counts, err := ch.apiProvider.Slack(ctx).ClientCounts(ctx)
 	if err != nil {
 		ch.logger.Error("ClientCounts failed", zap.Error(err))
 		return nil, fmt.Errorf("failed to get client counts: %v", err)
@@ -867,7 +1058,7 @@ func (ch *ConversationsHandler) processClientCountsResponse(ctx context.Context,
 			backfilled++
 			continue
 		}
-		history, err := ch.apiProvider.Slack().GetConversationHistoryContext(ctx,
+		history, err := ch.apiProvider.Slack(ctx).GetConversationHistoryContext(ctx,
 			&slack.GetConversationHistoryParameters{
 				ChannelID: unreadChannels[i].ChannelID,
 				Oldest:    unreadChannels[i].LastRead,
@@ -906,7 +1097,7 @@ func (ch *ConversationsHandler) processClientCountsResponse(ctx context.Context,
 			Inclusive: false,
 		}
 
-		history, err := ch.apiProvider.Slack().GetConversationHistoryContext(ctx, &historyParams)
+		history, err := ch.apiProvider.Slack(ctx).GetConversationHistoryContext(ctx, &historyParams)
 		if err != nil {
 			ch.logger.Warn("Failed to get history for channel",
 				zap.String("channel", unreadChannels[i].ChannelID),
@@ -1035,7 +1226,7 @@ func (ch *ConversationsHandler) getUnreadsViaConversationsInfo(ctx context.Conte
 		}
 
 		history, err := limiter.CallWithRetry(ctx, rl, 2, slackRetryAfter, func() (*slack.GetConversationHistoryResponse, error) {
-			return ch.apiProvider.Slack().GetConversationHistoryContext(ctx, &historyParams)
+			return ch.apiProvider.Slack(ctx).GetConversationHistoryContext(ctx, &historyParams)
 		})
 		if err != nil {
 			ch.logger.Warn("Failed to get history for channel",
@@ -1148,7 +1339,7 @@ func (ch *ConversationsHandler) scanTypeGroupForUnreads(
 			Cursor:          cursor,
 		}
 
-		channels, nextCursor, err := ch.apiProvider.Slack().GetConversationsForUserContext(ctx, userConvParams)
+		channels, nextCursor, err := ch.apiProvider.Slack(ctx).GetConversationsForUserContext(ctx, userConvParams)
 		apiCalls++
 		if err != nil {
 			ch.logger.Warn("Failed to list conversations for type group",
@@ -1181,7 +1372,7 @@ func (ch *ConversationsHandler) scanTypeGroupForUnreads(
 			// that silently skip channels (see: slack-go does NOT auto-retry
 			// on *RateLimitedError for standard client methods).
 			info, err := limiter.CallWithRetry(ctx, rl, 2, slackRetryAfter, func() (*slack.Channel, error) {
-				return ch.apiProvider.Slack().GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
+				return ch.apiProvider.Slack(ctx).GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
 					ChannelID: channel.ID,
 				})
 			})
@@ -1242,7 +1433,7 @@ func (ch *ConversationsHandler) scanTypeGroupForUnreads(
 					Inclusive: false,
 				}
 				history, err := limiter.CallWithRetry(ctx, rl, 2, slackRetryAfter, func() (*slack.GetConversationHistoryResponse, error) {
-					return ch.apiProvider.Slack().GetConversationHistoryContext(ctx, &historyParams)
+					return ch.apiProvider.Slack(ctx).GetConversationHistoryContext(ctx, &historyParams)
 				})
 				apiCalls++
 				if err != nil {
@@ -1358,7 +1549,7 @@ func (ch *ConversationsHandler) ConversationsMarkHandler(ctx context.Context, re
 			ChannelID: channel,
 			Limit:     1,
 		}
-		history, err := ch.apiProvider.Slack().GetConversationHistoryContext(ctx, &historyParams)
+		history, err := ch.apiProvider.Slack(ctx).GetConversationHistoryContext(ctx, &historyParams)
 		if err != nil {
 			ch.logger.Error("Failed to get latest message", zap.Error(err))
 			return nil, fmt.Errorf("failed to get latest message: %v", err)
@@ -1372,7 +1563,7 @@ func (ch *ConversationsHandler) ConversationsMarkHandler(ctx context.Context, re
 	}
 
 	// Mark the conversation as read
-	err = ch.apiProvider.Slack().MarkConversationContext(ctx, channel, ts)
+	err = ch.apiProvider.Slack(ctx).MarkConversationContext(ctx, channel, ts)
 	if err != nil {
 		ch.logger.Error("Failed to mark conversation", zap.Error(err))
 		return nil, fmt.Errorf("failed to mark conversation as read: %v", err)
@@ -1398,7 +1589,7 @@ func (ch *ConversationsHandler) ConversationsLeaveHandler(ctx context.Context, r
 		return nil, fmt.Errorf("failed to resolve channel: %w", err)
 	}
 
-	notInChannel, err := ch.apiProvider.Slack().LeaveConversationContext(ctx, channel)
+	notInChannel, err := ch.apiProvider.Slack(ctx).LeaveConversationContext(ctx, channel)
 	if err != nil {
 		ch.logger.Error("Failed to leave conversation", zap.Error(err))
 		return nil, fmt.Errorf("failed to leave conversation: %v", err)
@@ -1426,7 +1617,7 @@ func (ch *ConversationsHandler) ConversationsJoinHandler(ctx context.Context, re
 		return nil, fmt.Errorf("failed to resolve channel: %w", err)
 	}
 
-	_, _, _, err = ch.apiProvider.Slack().JoinConversationContext(ctx, channel)
+	_, _, _, err = ch.apiProvider.Slack(ctx).JoinConversationContext(ctx, channel)
 	if err != nil {
 		ch.logger.Error("Failed to join conversation", zap.Error(err))
 		return nil, fmt.Errorf("failed to join conversation: %v", err)
@@ -1783,6 +1974,11 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 		return nil, errors.New("thread_ts must be a valid timestamp in format 1234567890.123456")
 	}
 
+	replyBroadcast, err := parseReplyBroadcastArg(request)
+	if err != nil {
+		return nil, err
+	}
+
 	msgText := request.GetString("text", "")
 	if msgText == "" {
 		// Backward compatibility with "payload" parameter
@@ -1833,11 +2029,12 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 	}
 
 	return &addMessageParams{
-		channel:     channel,
-		threadTs:    threadTs,
-		text:        msgText,
-		contentType: contentType,
-		blocks:      blocks,
+		channel:        channel,
+		threadTs:       threadTs,
+		text:           msgText,
+		contentType:    contentType,
+		blocks:         blocks,
+		replyBroadcast: replyBroadcast,
 	}, nil
 }
 

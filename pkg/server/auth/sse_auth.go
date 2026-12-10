@@ -39,21 +39,35 @@ func validateToken(ctx context.Context, logger *zap.Logger) (bool, error) {
 		return true, nil
 	}
 
+	// X-MCP-API-Key takes precedence when Authorization carries a Slack token (OAuth / header auth).
+	if mcpKey, ok := ctx.Value(mcpAPIKeyKey{}).(string); ok && mcpKey != "" {
+		mcpKey = NormalizeBearer(mcpKey)
+		if subtle.ConstantTimeCompare([]byte(keyA), []byte(mcpKey)) != 1 {
+			logger.Warn("Invalid MCP API key provided via X-MCP-API-Key",
+				zap.String("context", "http"),
+			)
+			return false, fmt.Errorf("invalid auth token")
+		}
+		return true, nil
+	}
+
 	keyB, ok := ctx.Value(authKey{}).(string)
-	if !ok {
+	if !ok || keyB == "" {
 		logger.Warn("Missing auth token in context",
 			zap.String("context", "http"),
 		)
 		return false, fmt.Errorf("missing auth")
 	}
 
-	logger.Debug("Validating auth token",
-		zap.String("context", "http"),
-		zap.Bool("has_bearer_prefix", strings.HasPrefix(keyB, "Bearer ")),
-	)
+	keyB = NormalizeBearer(keyB)
 
-	if strings.HasPrefix(keyB, "Bearer ") {
-		keyB = strings.TrimPrefix(keyB, "Bearer ")
+	// Authorization is a Slack token (TrueFoundry OAuth or individual Slack credentials).
+	// Treat as authenticated for MCP gateway purposes; Slack API auth is enforced separately.
+	if IsSlackToken(keyB) {
+		logger.Debug("Authorization carries a Slack token; accepting as request credential",
+			zap.String("context", "http"),
+		)
+		return true, nil
 	}
 
 	if subtle.ConstantTimeCompare([]byte(keyA), []byte(keyB)) != 1 {
@@ -69,11 +83,27 @@ func validateToken(ctx context.Context, logger *zap.Logger) (bool, error) {
 	return true, nil
 }
 
-// AuthFromRequest extracts the auth token from the request headers.
+type mcpAPIKeyKey struct{}
+
+// AuthFromRequest extracts MCP and Slack credentials from request headers into context.
 func AuthFromRequest(logger *zap.Logger) func(context.Context, *http.Request) context.Context {
 	return func(ctx context.Context, r *http.Request) context.Context {
 		authHeader := r.Header.Get("Authorization")
-		return withAuthKey(ctx, authHeader)
+		ctx = withAuthKey(ctx, authHeader)
+
+		if mcpKey := strings.TrimSpace(r.Header.Get(HeaderMCPAPIKey)); mcpKey != "" {
+			ctx = context.WithValue(ctx, mcpAPIKeyKey{}, mcpKey)
+		}
+
+		if slackToken := ExtractSlackTokenFromRequest(r); slackToken != "" {
+			logger.Debug("Slack token extracted from request headers",
+				zap.String("context", "http"),
+				zap.Bool("is_bot", strings.HasPrefix(slackToken, "xoxb-") || strings.HasPrefix(slackToken, "xoxe.xoxb-")),
+			)
+			ctx = WithSlackToken(ctx, slackToken)
+		}
+
+		return ctx
 	}
 }
 

@@ -60,7 +60,7 @@ func (ch *ChannelsHandler) ChannelsResource(ctx context.Context, request mcp.Rea
 		return nil, err
 	}
 
-	ar, err := ch.apiProvider.Slack().AuthTest()
+	ar, err := ch.apiProvider.Slack(ctx).AuthTest()
 	if err != nil {
 		ch.logger.Error("Auth test failed", zap.Error(err))
 		return nil, err
@@ -278,7 +278,7 @@ func (ch *ChannelsHandler) ChannelsMeHandler(ctx context.Context, request mcp.Ca
 			Cursor:          apiCursor,
 			ExcludeArchived: true,
 		}
-		channels, nextCursor, err := ch.apiProvider.Slack().GetConversationsForUserContext(ctx, params)
+		channels, nextCursor, err := ch.apiProvider.Slack(ctx).GetConversationsForUserContext(ctx, params)
 		if err != nil {
 			ch.logger.Error("Failed to fetch user conversations", zap.Error(err))
 			return nil, fmt.Errorf("failed to fetch your channels: %v", err)
