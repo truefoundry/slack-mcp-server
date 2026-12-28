@@ -211,6 +211,9 @@ type Channel struct {
 }
 
 type SlackAPI interface {
+	// IsBotToken reports whether the client uses a bot token (xoxb).
+	IsBotToken() bool
+
 	// Standard slack-go API methods
 	AuthTest() (*slack.AuthTestResponse, error)
 	AuthTestContext(ctx context.Context) (*slack.AuthTestResponse, error)

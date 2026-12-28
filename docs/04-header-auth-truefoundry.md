@@ -84,5 +84,6 @@ auth_data:
 - Write tools still need the usual enable flags (`SLACK_MCP_ADD_MESSAGE_TOOL=true`, etc.).
 - With message posting enabled, `conversations_update_message` and `conversations_delete_message` are also registered. Set `reply_broadcast: true` with `thread_ts` to also send a thread reply to the channel.
 - Search still requires a **user** token (`xoxp`); bot tokens cannot use `search.messages`.
+- Set `SLACK_MCP_MESSAGE_ATTRIBUTION` (for example `via CodeForge`) to show which agent wrote a message posted with a person's token. The footer is added under the message. With an OAuth user token (`xoxp`), Slack also shows its own "via [app]" badge next to the name, for the Slack app that issued the token.
 - Channel/user name caches are skipped in header-only mode because the Slack token is not known at startup. Use channel IDs and user IDs (`C...`, `U...`) instead of `#name` / `@name`.
 - `users_search` by name or email lists workspace users with the request token when that cache is empty. Email lookup needs `users:read.email`.

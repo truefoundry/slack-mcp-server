@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -230,31 +231,13 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 		return nil, errors.New("reply_broadcast only applies to thread replies: set thread_ts to the parent message timestamp")
 	}
 
-	if params.blocks != nil {
-		// Raw blocks provided: use them directly. If text is also provided, it
-		// serves as the notification/fallback text.
-		options = append(options, slack.MsgOptionBlocks(params.blocks...))
-		if params.text != "" {
-			options = append(options, slack.MsgOptionText(params.text, false))
-		}
-	} else {
-		switch params.contentType {
-		case "text/plain":
-			options = append(options, slack.MsgOptionDisableMarkdown())
-			options = append(options, slack.MsgOptionText(params.text, false))
-		case "text/markdown":
-			blocks, err := slackGoUtil.ConvertMarkdownTextToBlocks(params.text)
-			if err != nil {
-				ch.logger.Warn("Markdown parsing error", zap.Error(err))
-				options = append(options, slack.MsgOptionDisableMarkdown())
-				options = append(options, slack.MsgOptionText(params.text, false))
-			} else {
-				options = append(options, slack.MsgOptionBlocks(blocks...))
-			}
-		default:
-			return nil, errors.New("content_type must be either 'text/plain' or 'text/markdown'")
-		}
+	// Raw blocks are used as given, with text as the notification fallback.
+	// Otherwise the text is rendered according to content_type.
+	contentOptions, err := messageContentOptions(ch.logger, params.text, params.contentType, params.blocks, messageAttribution(ch.apiProvider.Slack(ctx)))
+	if err != nil {
+		return nil, err
 	}
+	options = append(options, contentOptions...)
 
 	unfurlOpt := os.Getenv("SLACK_MCP_ADD_MESSAGE_UNFURLING")
 	if text.IsUnfurlingEnabled(params.text, unfurlOpt, ch.logger) {
@@ -344,10 +327,48 @@ func parseMessageBlocks(request mcp.CallToolRequest) ([]slack.Block, error) {
 	return slackBlocks.BlockSet, nil
 }
 
-func messageContentOptions(textValue, contentType string, blocks []slack.Block) ([]slack.MsgOption, error) {
+// maxMessageBlocks is Slack's limit on blocks in one message.
+const maxMessageBlocks = 50
+
+// messageAttribution returns the footer for a message posted with this client,
+// read from SLACK_MCP_MESSAGE_ATTRIBUTION (for example "via CodeForge").
+// It returns "" when the variable is unset or the client uses a bot token:
+// Slack already shows the app name and an APP label on bot posts.
+func messageAttribution(client provider.SlackAPI) string {
+	attribution := strings.TrimSpace(os.Getenv("SLACK_MCP_MESSAGE_ATTRIBUTION"))
+	if attribution == "" {
+		return ""
+	}
+	if client.IsBotToken() { 
+		// Slack already shows the app name and an APP label on bot posts
+		return ""
+	}
+	return attribution
+}
+
+// withAttributionBlock returns blocks with a context block holding the
+// attribution added at the end. It leaves blocks unchanged when there is no
+// attribution or the message already has as many blocks as Slack allows.
+func withAttributionBlock(blocks []slack.Block, attribution string) []slack.Block {
+	if attribution == "" || len(blocks) >= maxMessageBlocks {
+		return blocks
+	}
+	footer := slack.NewContextBlock("", slack.NewTextBlockObject(slack.MarkdownType, attribution, false, false))
+	return append(slices.Clip(blocks), footer)
+}
+
+// withAttributionLine adds the attribution as the last line of a text-only message.
+func withAttributionLine(textValue, attribution string) string {
+	if attribution == "" {
+		return textValue
+	}
+	return textValue + "\n\n" + attribution
+}
+
+func messageContentOptions(logger *zap.Logger, textValue, contentType string, blocks []slack.Block, attribution string) ([]slack.MsgOption, error) {
 	var options []slack.MsgOption
 	if blocks != nil {
-		options = append(options, slack.MsgOptionBlocks(blocks...))
+		options = append(options, slack.MsgOptionBlocks(withAttributionBlock(blocks, attribution)...))
 		if textValue != "" {
 			options = append(options, slack.MsgOptionText(textValue, false))
 		}
@@ -356,14 +377,15 @@ func messageContentOptions(textValue, contentType string, blocks []slack.Block) 
 	switch contentType {
 	case "text/plain":
 		options = append(options, slack.MsgOptionDisableMarkdown())
-		options = append(options, slack.MsgOptionText(textValue, false))
+		options = append(options, slack.MsgOptionText(withAttributionLine(textValue, attribution), false))
 	case "text/markdown":
 		converted, err := slackGoUtil.ConvertMarkdownTextToBlocks(textValue)
 		if err != nil {
+			logger.Warn("Markdown parsing error", zap.Error(err))
 			options = append(options, slack.MsgOptionDisableMarkdown())
-			options = append(options, slack.MsgOptionText(textValue, false))
+			options = append(options, slack.MsgOptionText(withAttributionLine(textValue, attribution), false))
 		} else {
-			options = append(options, slack.MsgOptionBlocks(converted...))
+			options = append(options, slack.MsgOptionBlocks(withAttributionBlock(converted, attribution)...))
 			options = append(options, slack.MsgOptionText(textValue, false))
 		}
 	default:
@@ -428,7 +450,7 @@ func (ch *ConversationsHandler) ConversationsUpdateMessageHandler(ctx context.Co
 		return nil, errors.New("either text or blocks must be provided")
 	}
 
-	options, err := messageContentOptions(msgText, contentType, blocks)
+	options, err := messageContentOptions(ch.logger, msgText, contentType, blocks, messageAttribution(ch.apiProvider.Slack(ctx)))
 	if err != nil {
 		return nil, err
 	}
